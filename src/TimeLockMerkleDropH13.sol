@@ -7,6 +7,7 @@ import {BitMaps} from "@openzeppelin/contracts/utils/structs/BitMaps.sol";
 
 /// @notice Hour 13 of the cee.wtf Secret Santa drop. Claims record submissions and pay nothing.
 /// @dev Proofs check only the supplied hash. They do not authenticate the index or the sender.
+/// A claim needs a nonempty proof, so the campaign tree must have at least two leaves.
 contract TimeLockMerkleDropH13 is ReentrancyGuard {
     using BitMaps for BitMaps.BitMap;
 
@@ -71,6 +72,7 @@ contract TimeLockMerkleDropH13 is ReentrancyGuard {
     }
 
     /// @dev As in MerkleProof.verify, an empty proof verifies exactly when leaf == MERKLE_ROOT.
+    /// This view is informational: claim() refuses every empty proof, the public root included.
     function verifyLeaf(bytes32 leaf, bytes32[] calldata proof) public pure returns (bool) {
         return MerkleProof.verify(proof, MERKLE_ROOT, leaf);
     }
@@ -80,7 +82,8 @@ contract TimeLockMerkleDropH13 is ReentrancyGuard {
         if (block.timestamp < UNLOCK_AT) revert NotYetUnlocked();
         if (block.timestamp >= EXPIRES_AT) revert DropExpired();
         if (isClaimed(index)) revert AlreadyClaimed();
-        if (!verifyLeaf(leaf, proof)) revert InvalidProof();
+        // An empty proof reduces the check to leaf == MERKLE_ROOT, a public constant, and proves no membership.
+        if (proof.length == 0 || !verifyLeaf(leaf, proof)) revert InvalidProof();
 
         // The expiry check bounds the timestamp to less than EXPIRES_AT (a uint64).
         uint64 claimedAt = uint64(block.timestamp);
