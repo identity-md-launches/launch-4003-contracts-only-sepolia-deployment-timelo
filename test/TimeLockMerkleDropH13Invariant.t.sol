@@ -3,24 +3,27 @@ pragma solidity ^0.8.24;
 
 import {Test} from "forge-std/Test.sol";
 import {TimeLockMerkleDropH13 as Drop} from "src/TimeLockMerkleDropH13.sol";
+import {SampleTree} from "./SampleTree.sol";
 
 uint256 constant OPEN = 1_798_696_800;
 uint256 constant END = OPEN + 1 days;
-bytes32 constant ROOT = 0x5c1348f608ad4e65975bf3470277207c7f2d3b34fb323c57e49546129732a259;
 address constant OWNER = 0x293a101C65A367263141E0F354f1c6fCD190CEf3;
 uint256 constant ACTORS = 3;
-uint256 constant INDICES = 7;
+uint256 constant INDICES = 9;
 
 contract DropHandler is Test {
     struct Submission {
         address claimant;
         uint256 timestamp;
+        bytes32 leaf;
     }
 
     Drop private immutable drop;
     address[ACTORS] public actors;
-    // Revisit indices often, including adjacent bits in the first, second and last words.
-    uint256[INDICES] public indices = [uint256(0), 254, 255, 256, 257, type(uint256).max - 1, type(uint256).max];
+    // Revisit indices often, including adjacent bits in the first, second and last words and
+    // indices that agree with 0 in their low bits.
+    uint256[INDICES] public indices =
+        [uint256(0), 254, 255, 256, 257, 1 << 16, 1 << 128, type(uint256).max - 1, type(uint256).max];
     mapping(uint256 => Submission) public firstClaim;
     mapping(address => uint256) public expectedBalance;
     uint256 public deposited;
@@ -47,7 +50,9 @@ contract DropHandler is Test {
             vm.warp(time + 1);
         } else {
             uint256 next = time + bound(secondsSeed, 4 hours, 8 hours);
-            vm.warp(time < END && next >= END ? END - 1 : next);
+            if (time < OPEN && next >= OPEN) next = OPEN - 1;
+            else if (time < END && next >= END) next = END - 1;
+            vm.warp(next);
         }
     }
 
@@ -64,15 +69,20 @@ contract DropHandler is Test {
         deposited += amount;
     }
 
-    function claim(uint8 actorSeed, uint8 indexSeed, bool valid) external {
+    /// Half the attempts carry a genuine leaf and path, the rest a damaged path or the public root alone.
+    function claim(uint8 actorSeed, uint8 indexSeed, uint8 leafSeed, uint8 kind) external {
         address sender = actors[actorSeed % actors.length];
         uint256 index = indices[indexSeed % indices.length];
-        bool eligible = valid && block.timestamp >= OPEN && block.timestamp < END && firstClaim[index].timestamp == 0;
-        bytes32 leaf = valid ? ROOT : bytes32(0);
+        bytes32 leaf = SampleTree.leaf(leafSeed);
+        bytes32[] memory proof = SampleTree.proof(leafSeed);
+        if (kind % 4 == 1) proof[kind % SampleTree.LEVELS] ^= bytes32(uint256(1));
+        if (kind % 4 == 3) (leaf, proof) = (SampleTree.root(), new bytes32[](0));
+        bool eligible =
+            kind % 2 == 0 && block.timestamp >= OPEN && block.timestamp < END && firstClaim[index].timestamp == 0;
         vm.prank(sender);
-        (bool ok,) = address(drop).call(abi.encodeCall(drop.claim, (index, leaf, new bytes32[](0))));
+        (bool ok,) = address(drop).call(abi.encodeCall(drop.claim, (index, leaf, proof)));
         if (ok != eligible) wrongClaimOutcome = true;
-        if (ok && eligible) firstClaim[index] = Submission(sender, block.timestamp);
+        if (ok && eligible) firstClaim[index] = Submission(sender, block.timestamp, leaf);
     }
 
     function sweep(uint8 actorSeed, uint8 recipientSeed) external {
@@ -93,15 +103,15 @@ contract DropHandler is Test {
 }
 
 /// forge-config: default.invariant.runs = 256
-/// forge-config: default.invariant.depth = 48
+/// forge-config: default.invariant.depth = 64
 contract TimeLockMerkleDropH13InvariantTest is Test {
     Drop private drop;
     DropHandler private handler;
 
     function setUp() public {
         vm.chainId(11155111);
-        vm.warp(OPEN - 1);
-        drop = new Drop();
+        vm.warp(OPEN - 4 hours);
+        drop = SampleTree.deployVault();
         handler = new DropHandler(drop);
         targetContract(address(handler));
     }
@@ -123,11 +133,11 @@ contract TimeLockMerkleDropH13InvariantTest is Test {
         assertEq(drop.totalSupply(), 0);
         for (uint256 i; i < INDICES; ++i) {
             uint256 index = handler.indices(i);
-            (address expected, uint256 at) = handler.firstClaim(index);
+            (address expected, uint256 at, bytes32 expectedLeaf) = handler.firstClaim(index);
             (address claimant, bytes32 leaf, uint64 claimedAt) = drop.claimRecord(index);
             assertEq(drop.isClaimed(index), at != 0);
             assertEq(claimant, expected);
-            assertEq(leaf, at == 0 ? bytes32(0) : ROOT);
+            assertEq(leaf, expectedLeaf);
             assertEq(claimedAt, at);
         }
     }
